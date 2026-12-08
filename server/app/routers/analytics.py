@@ -9,6 +9,7 @@ from pydantic import BaseModel
 from .. import models, oauth2
 from ..database import get_db
 from ..config import settings
+from ..utils import GroqResponseError, extract_groq_content
 
 router = APIRouter(prefix="/analytics", tags=["Analytics"])
 
@@ -232,14 +233,19 @@ Keep your response highly concise, professional, and specific to their data (e.g
                         "Content-Type": "application/json"
                     },
                     json={
-                        "model": "llama-3.1-8b-instant",
+                        "model": settings.groq_model,
                         "messages": [{"role": "user", "content": prompt}],
                         "temperature": 0.5,
                         "max_tokens": 300
                     }
                 )
                 if response.status_code == 200:
-                    advisor_insights = response.json()["choices"][0]["message"]["content"].strip()
+                    try:
+                        advisor_insights = extract_groq_content(
+                            response.json(), "AI writing advisor"
+                        )
+                    except GroqResponseError as exc:
+                        advisor_insights = "AI advisor unavailable: " + str(exc)
                 else:
                     advisor_insights = "Error generating AI recommendations: status code " + str(response.status_code)
         except Exception as e:

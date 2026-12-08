@@ -4,7 +4,7 @@ annotated-types==0.7.0
 anyio==4.13.0
 bcrypt==3.2.2
 cffi==2.0.0
-click==8.3.2
+click==8.5.0
 cryptography==46.0.7
 dnspython==2.8.0
 ecdsa==0.19.2
@@ -44,3 +44,5 @@ cloudinary==1.44.1
 httpx==0.28.1
 pgvector==0.5.0
 edge-tts==7.2.8
+huggingface_hub==2.0.0
+Pillow==12.3.0
