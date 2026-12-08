@@ -3,6 +3,9 @@ import api from './axios';
 export const getPosts = (params = {}) =>
   api.get('/posts/', { params });
 
+export const searchPosts = (query, params = {}) =>
+  api.get('/posts/search', { params: { q: query, ...params } });
+
 export const getPost = (id) =>
   api.get(`/posts/${id}`);
 

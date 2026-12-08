@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback } from 'react';
 import { useSearchParams, useNavigate } from 'react-router-dom';
 import { ChevronDown } from 'lucide-react';
-import { getPosts, getFollowingPosts, getRecommendedPosts, getTrendingPosts } from '../api/posts';
+import { getPosts, getFollowingPosts, getRecommendedPosts, getTrendingPosts, searchPosts } from '../api/posts';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import PostCard from '../components/PostCard';
@@ -32,10 +32,10 @@ export default function FeedPage() {
         const res = await getRecommendedPosts({ limit: 30 });
         data = res.data;
       } else {
-        const params = { limit: 30 };
         const search = searchParams.get('search');
-        if (search) params.search = search;
-        const res = await getPosts(params);
+        const res = search
+          ? await searchPosts(search, { limit: 30 })
+          : await getPosts({ limit: 30 });
         data = res.data;
       }
       setPosts(data);

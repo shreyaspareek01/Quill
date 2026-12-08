@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Search, Feather } from 'lucide-react';
-import { getPosts } from '../api/posts';
+import { getPosts, searchPosts } from '../api/posts';
 import { getUsers } from '../api/users';
 import { followUser, unfollowUser, getFollowStatus } from '../api/follows';
 import { useAuth } from '../context/AuthContext';
@@ -104,13 +104,14 @@ export default function ExplorePage() {
   const [loading, setLoading] = useState(true);
   const debounceRef           = useRef(null);
 
-  /* ── Fetch posts (with optional search) ── */
+  /* ── Fetch posts (semantic search when a query is present) ── */
   const fetchPosts = useCallback(async (q = '') => {
     setLoading(true);
     try {
-      const params = { limit: 50 };
-      if (q) params.search = q;
-      const { data } = await getPosts(params);
+      const trimmed = q.trim();
+      const { data } = trimmed
+        ? await searchPosts(trimmed, { limit: 50 })
+        : await getPosts({ limit: 50 });
       setPosts(data);
     } catch { toast.error('Failed to load posts'); }
     finally { setLoading(false); }
