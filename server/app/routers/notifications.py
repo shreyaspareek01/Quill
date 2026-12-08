@@ -1,13 +1,17 @@
 import asyncio
 import json
-from fastapi import APIRouter, Depends, Request, Query
+import logging
+
+from fastapi import APIRouter, Depends, HTTPException, Request, Query
 from fastapi.responses import StreamingResponse
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
+from starlette.concurrency import run_in_threadpool
 
 from .. import models, oauth2
 from ..database import get_db, SessionLocal
 
 router = APIRouter(prefix="/notifications", tags=["Notifications"])
+logger = logging.getLogger(__name__)
 
 
 # ── Helper ──────────────────────────────────────────────────────────────────
@@ -33,6 +37,71 @@ def _serialize(n: models.Notification) -> dict:
             "title": n.post.title if n.post else None,
         } if n.post_id else None,
     }
+
+
+def _latest_notification_id(user_id: int) -> int:
+    db_session = SessionLocal()
+    try:
+        last = (
+            db_session.query(models.Notification)
+            .filter(models.Notification.user_id == user_id)
+            .order_by(models.Notification.id.desc())
+            .first()
+        )
+        return last.id if last else 0
+    finally:
+        db_session.close()
+
+
+def _fetch_notification_batch(user_id: int, last_id: int):
+    """Return (new_last_id, payload); payload is None when nothing is new.
+
+    The session is opened and closed inside the worker thread so it is never
+    held across an SSE yield.
+    """
+    db_session = SessionLocal()
+    try:
+        new = (
+            db_session.query(models.Notification)
+            .options(
+                selectinload(models.Notification.actor),
+                selectinload(models.Notification.post),
+            )
+            .filter(
+                models.Notification.user_id == user_id,
+                models.Notification.id > last_id,
+            )
+            .order_by(models.Notification.id.asc())
+            .all()
+        )
+        if not new:
+            return last_id, None
+        return new[-1].id, json.dumps([_serialize(n) for n in new])
+    finally:
+        db_session.close()
+
+
+def _resolve_notification_stream_user(actual_token: str):
+    """Validate the SSE token and return the user id, or None if invalid."""
+    from ..oauth2 import verify_access_token
+
+    try:
+        token_data = verify_access_token(
+            actual_token, HTTPException(status_code=401)
+        )
+    except (HTTPException, ValueError):
+        return None
+
+    auth_db = SessionLocal()
+    try:
+        user = (
+            auth_db.query(models.User)
+            .filter(models.User.id == token_data.id)
+            .first()
+        )
+        return user.id if user else None
+    finally:
+        auth_db.close()
 
 
 def create_notification(
@@ -63,16 +132,22 @@ def create_notification(
 
 @router.get("/")
 def list_notifications(
-    limit: int = 20,
+    limit: int = Query(20, ge=1, le=100),
+    skip: int = Query(0, ge=0),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(oauth2.get_current_user),
 ):
-    """Return the 20 most-recent notifications for the current user."""
+    """Return the most-recent notifications for the current user."""
     notifs = (
         db.query(models.Notification)
+        .options(
+            selectinload(models.Notification.actor),
+            selectinload(models.Notification.post),
+        )
         .filter(models.Notification.user_id == current_user.id)
-        .order_by(models.Notification.created_at.desc())
+        .order_by(models.Notification.created_at.desc(), models.Notification.id.desc())
         .limit(limit)
+        .offset(skip)
         .all()
     )
     return [_serialize(n) for n in notifs]
@@ -108,7 +183,6 @@ def unread_count(
 async def notification_stream(
     request: Request,
     token: str = Query(None),
-    db: Session = Depends(get_db),
 ):
     """
     Server-Sent Events stream — pushes new notifications to the client
@@ -118,9 +192,6 @@ async def notification_stream(
     parameter if the standard 'Authorization' header is absent (since native
     EventSource does not support custom headers).
     """
-    from ..oauth2 import verify_access_token
-    from fastapi import HTTPException
-
     actual_token = None
     auth_header = request.headers.get("Authorization")
     if auth_header and auth_header.startswith("Bearer "):
@@ -131,63 +202,33 @@ async def notification_stream(
     if not actual_token:
         raise HTTPException(status_code=401, detail="Not authorized")
 
-    try:
-        token_data = verify_access_token(
-            actual_token, HTTPException(status_code=401)
-        )
-        user = (
-            db.query(models.User)
-            .filter(models.User.id == token_data.id)
-            .first()
-        )
-    except Exception:
+    uid = await run_in_threadpool(_resolve_notification_stream_user, actual_token)
+    if uid is None:
         raise HTTPException(status_code=401, detail="Not authorized")
-
-    if not user:
-        raise HTTPException(status_code=401, detail="Not authorized")
-
-    uid = user.id
 
     async def event_generator():
         # Seed last_id so we only stream NEW notifications, not history
-        db_session = SessionLocal()
-        try:
-            last = (
-                db_session.query(models.Notification)
-                .filter(models.Notification.user_id == uid)
-                .order_by(models.Notification.id.desc())
-                .first()
-            )
-            last_id = last.id if last else 0
-        finally:
-            db_session.close()
+        last_id = await run_in_threadpool(_latest_notification_id, uid)
 
         while True:
             if await request.is_disconnected():
                 break
             await asyncio.sleep(4)
-            db_session = SessionLocal()
             try:
-                new = (
-                    db_session.query(models.Notification)
-                    .filter(
-                        models.Notification.user_id == uid,
-                        models.Notification.id > last_id,
-                    )
-                    .order_by(models.Notification.id.asc())
-                    .all()
+                last_id, payload = await run_in_threadpool(
+                    _fetch_notification_batch, uid, last_id
                 )
-                if new:
-                    last_id = new[-1].id
-                    payload = json.dumps([_serialize(n) for n in new])
-                    yield f"data: {payload}\n\n"
-                else:
-                    # Keepalive comment — prevents proxy/browser timeout
-                    yield ": keepalive\n\n"
             except Exception:
+                logger.exception(
+                    "Notification stream poll failed for user_id=%s", uid
+                )
                 yield ": error\n\n"
-            finally:
-                db_session.close()
+                continue
+            if payload is not None:
+                yield f"data: {payload}\n\n"
+            else:
+                # Keepalive comment — prevents proxy/browser timeout
+                yield ": keepalive\n\n"
 
     return StreamingResponse(
         event_generator(),

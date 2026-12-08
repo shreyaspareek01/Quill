@@ -3,7 +3,7 @@ from sqlalchemy.orm import Session
 import httpx
 from fastapi import APIRouter,Depends,status
 from fastapi.exceptions import HTTPException
-from ..schemas import UserLogin,Token,GoogleLoginRequest
+from ..schemas import Token,GoogleLoginRequest
 from .. import models,utils,oauth2
 from ..config import settings
 from fastapi.security.oauth2 import OAuth2PasswordRequestForm

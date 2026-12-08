@@ -2,7 +2,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import text
 from ..database import get_db
 from .. import models, oauth2
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 router = APIRouter(prefix="/follows", tags=["Follows"])
 
@@ -128,19 +128,37 @@ def unfollow_user(user_id: int, db: Session = Depends(get_db), current_user: mod
     return
 
 @router.get("/{user_id}/followers", response_model=list[dict])
-def get_followers(user_id: int, db: Session = Depends(get_db)):
-    follows = db.query(models.Follow).filter(models.Follow.following_id == user_id).all()
+def get_followers(user_id: int, db: Session = Depends(get_db), limit: int = Query(50, ge=1, le=100), skip: int = Query(0, ge=0)):
+    follows = (
+        db.query(models.Follow)
+        .filter(models.Follow.following_id == user_id)
+        .order_by(models.Follow.created_at.desc(), models.Follow.follower_id.desc())
+        .limit(limit)
+        .offset(skip)
+        .all()
+    )
     user_ids = [f.follower_id for f in follows]
     users = db.query(models.User).filter(models.User.id.in_(user_ids)).all() if user_ids else []
-    return [{"id": u.id, "email": u.email, "username": u.username, "full_name": u.full_name, "avatar_url": u.avatar_url} for u in users]
+    users_by_id = {u.id: u for u in users}
+    ordered_users = [users_by_id[uid] for uid in user_ids if uid in users_by_id]
+    return [{"id": u.id, "email": u.email, "username": u.username, "full_name": u.full_name, "avatar_url": u.avatar_url} for u in ordered_users]
 
 
 @router.get("/{user_id}/following", response_model=list[dict])
-def get_following(user_id: int, db: Session = Depends(get_db)):
-    follows = db.query(models.Follow).filter(models.Follow.follower_id == user_id).all()
+def get_following(user_id: int, db: Session = Depends(get_db), limit: int = Query(50, ge=1, le=100), skip: int = Query(0, ge=0)):
+    follows = (
+        db.query(models.Follow)
+        .filter(models.Follow.follower_id == user_id)
+        .order_by(models.Follow.created_at.desc(), models.Follow.following_id.desc())
+        .limit(limit)
+        .offset(skip)
+        .all()
+    )
     user_ids = [f.following_id for f in follows]
     users = db.query(models.User).filter(models.User.id.in_(user_ids)).all() if user_ids else []
-    return [{"id": u.id, "email": u.email, "username": u.username, "full_name": u.full_name, "avatar_url": u.avatar_url} for u in users]
+    users_by_id = {u.id: u for u in users}
+    ordered_users = [users_by_id[uid] for uid in user_ids if uid in users_by_id]
+    return [{"id": u.id, "email": u.email, "username": u.username, "full_name": u.full_name, "avatar_url": u.avatar_url} for u in ordered_users]
 
 
 @router.get("/{user_id}/status")

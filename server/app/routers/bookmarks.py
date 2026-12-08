@@ -1,16 +1,25 @@
 from sqlalchemy.orm import Session
 from ..database import get_db
 from .. import models, oauth2
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 router = APIRouter(prefix="/bookmarks", tags=["Bookmarks"])
 
 @router.get("/")
-def get_bookmarks(db: Session = Depends(get_db), current_user: models.User = Depends(oauth2.get_current_user)):
-    bookmarks = db.query(models.Bookmark).filter(models.Bookmark.user_id == current_user.id).all()
+def get_bookmarks(db: Session = Depends(get_db), current_user: models.User = Depends(oauth2.get_current_user), limit: int = Query(50, ge=1, le=100), skip: int = Query(0, ge=0)):
+    bookmarks = (
+        db.query(models.Bookmark)
+        .filter(models.Bookmark.user_id == current_user.id)
+        .order_by(models.Bookmark.created_at.desc(), models.Bookmark.post_id.desc())
+        .limit(limit)
+        .offset(skip)
+        .all()
+    )
     post_ids = [b.post_id for b in bookmarks]
     posts = db.query(models.Post).filter(models.Post.id.in_(post_ids)).all() if post_ids else []
-    return [{"id": p.id, "title": p.title, "content": p.content[:100], "owner_id": p.owner_id, "created_at": p.created_at} for p in posts]
+    posts_by_id = {p.id: p for p in posts}
+    ordered_posts = [posts_by_id[post_id] for post_id in post_ids if post_id in posts_by_id]
+    return [{"id": p.id, "title": p.title, "content": p.content[:100], "owner_id": p.owner_id, "created_at": p.created_at} for p in ordered_posts]
 
 @router.post("/{post_id}", status_code=status.HTTP_201_CREATED)
 def bookmark_post(post_id: int, db: Session = Depends(get_db), current_user: models.User = Depends(oauth2.get_current_user)):

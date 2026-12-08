@@ -1,13 +1,25 @@
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 from ..database import get_db
 from .. import models, oauth2, schemas
-from fastapi import APIRouter, Depends, HTTPException, status
+from ..badges import compute_badges_for_users
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 router = APIRouter(prefix="/comments", tags=["Comments"])
 
 @router.get("/{post_id}", response_model=list[schemas.CommentResponse])
-def get_comments(post_id: int, db: Session = Depends(get_db)):
-    comments = db.query(models.Comment).filter(models.Comment.post_id == post_id).order_by(models.Comment.created_at.asc()).all()
+def get_comments(post_id: int, db: Session = Depends(get_db), limit: int = Query(100, ge=1, le=200), skip: int = Query(0, ge=0)):
+    comments = (
+        db.query(models.Comment)
+        .options(selectinload(models.Comment.user))
+        .filter(models.Comment.post_id == post_id)
+        .order_by(models.Comment.created_at.asc(), models.Comment.id.asc())
+        .limit(limit)
+        .offset(skip)
+        .all()
+    )
+    authors = {comment.user for comment in comments if comment.user is not None}
+    if authors:
+        compute_badges_for_users(db, authors)
     return comments
 
 @router.post("/", status_code=status.HTTP_201_CREATED, response_model=schemas.CommentResponse)

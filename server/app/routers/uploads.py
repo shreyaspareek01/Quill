@@ -8,7 +8,7 @@ router = APIRouter(prefix="/uploads", tags=["Uploads"])
 
 
 @router.post("/image")
-async def upload_image(
+def upload_image(
     file: UploadFile = File(...),
     user = Depends(oauth2.get_current_user),
 ):
@@ -48,7 +48,7 @@ async def upload_image(
     return {"image_url": upload_result.get("secure_url")}
 
 @router.post("/avatar")
-async def upload_avatar(
+def upload_avatar(
     file: UploadFile = File(...),
     user = Depends(oauth2.get_current_user),
 ):
@@ -66,7 +66,7 @@ async def upload_avatar(
     return {"url": upload_result.get("secure_url")}
 
 @router.post("/cover")
-async def upload_cover(
+def upload_cover(
     file: UploadFile = File(...),
     user = Depends(oauth2.get_current_user),
 ):

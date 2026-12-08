@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 from .. import schemas, database, models, oauth2
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 from typing import Optional
 from sqlalchemy import func
 
@@ -8,6 +8,10 @@ router = APIRouter(
     prefix="/reactions",
     tags=['Reactions']
 )
+
+# Detail rows feed a hover tooltip; capping them keeps the payload bounded
+# while the aggregate counts above remain exact.
+_REACTION_DETAILS_LIMIT = 100
 
 @router.post("/", status_code=status.HTTP_201_CREATED)
 def react(reaction: schemas.ReactionCreate, db: Session = Depends(database.get_db), user: models.User = Depends(oauth2.get_current_user)):
@@ -98,7 +102,14 @@ def get_reactions(post_id: int, db: Session = Depends(database.get_db), user: Op
             res["user_reaction"] = legacy_map.get(user_reaction, user_reaction)
 
     # Fetch reaction details (user profile info + reaction type)
-    reactions = db.query(models.Reaction).filter(models.Reaction.post_id == post_id).all()
+    reactions = (
+        db.query(models.Reaction)
+        .options(selectinload(models.Reaction.user))
+        .filter(models.Reaction.post_id == post_id)
+        .order_by(models.Reaction.created_at.desc(), models.Reaction.user_id.desc())
+        .limit(_REACTION_DETAILS_LIMIT)
+        .all()
+    )
     details = []
     for r in reactions:
         mapped_type = legacy_map.get(r.reaction_type, r.reaction_type)

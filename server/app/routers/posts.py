@@ -7,9 +7,10 @@ import cloudinary
 from sqlalchemy import func, text
 from ..schemas import PostCreate, PostResponse, PostResponseWithVotes, PostSummaryResponse, GenerateContentRequest, GenerateContentResponse, GenerateCoverResponse, PolishTitleResponse, CoachRequest, CommentResponse, TranslatePostRequest, TranslatePostResponse
 from fastapi.responses import StreamingResponse
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload, object_session
 from ..database import get_db 
 from .. import models,oauth2
+from ..badges import compute_badges_for_users
 from ..config import settings
 from ..utils import GroqResponseError, extract_groq_content
 from fastapi import status,Response,APIRouter,Depends,Query,Request
@@ -92,59 +93,71 @@ def _post_query_base(db, user_id):
         func.coalesce(repost_subquery, 0).label("repost_count")
     ).join(
         models.Vote, models.Vote.post_id == models.Post.id, isouter=True
+    ).options(
+        # Feed serialization includes Post.owner; load all owners in one extra
+        # query instead of one lazy query per post (N+1).
+        selectinload(models.Post.owner)
     )
     return base
 
 def _format_results(results):
-    return [{"Post": p, "votes": v, "has_voted": h, "has_reposted": hr, "comment_count": c, "repost_count": r} for p, v, h, hr, c, r in results]
+    rows = [{"Post": p, "votes": v, "has_voted": h, "has_reposted": hr, "comment_count": c, "repost_count": r} for p, v, h, hr, c, r in results]
+    # User.badges aggregates three tables per user; compute them for all owners
+    # in this response at once instead of once per post during serialization.
+    owners = {row["Post"].owner for row in rows if row["Post"].owner is not None}
+    if owners:
+        db = object_session(next(iter(owners)))
+        if db is not None:
+            compute_badges_for_users(db, owners)
+    return rows
 
 @router.get("/",response_model=list[PostResponseWithVotes])
-async def get_posts(db: Session = Depends(get_db), user: Optional[models.User] = Depends(oauth2.get_optional_user), limit: int = Query(10, ge=1, le=100), skip: int = Query(0, ge=0), search: Optional[str] = ""):
+def get_posts(db: Session = Depends(get_db), user: Optional[models.User] = Depends(oauth2.get_optional_user), limit: int = Query(10, ge=1, le=100), skip: int = Query(0, ge=0), search: Optional[str] = ""):
     user_id = user.id if user else -1
     results = _post_query_base(db, user_id).filter(
         models.Post.title.contains(search), models.Post.owner_id != user_id
-    ).group_by(models.Post.id).order_by(models.Post.created_at.desc()).limit(limit).offset(skip).all()
+    ).group_by(models.Post.id).order_by(models.Post.created_at.desc(), models.Post.id.desc()).limit(limit).offset(skip).all()
     return _format_results(results)
 
 @router.get("/user/{user_id}", response_model=list[PostResponseWithVotes])
-async def get_user_posts(user_id: int, db: Session = Depends(get_db), user: Optional[models.User] = Depends(oauth2.get_optional_user), limit: int = Query(50, ge=1, le=100), skip: int = Query(0, ge=0)):
+def get_user_posts(user_id: int, db: Session = Depends(get_db), user: Optional[models.User] = Depends(oauth2.get_optional_user), limit: int = Query(50, ge=1, le=100), skip: int = Query(0, ge=0)):
     current_user_id = user.id if user else -1
     results = _post_query_base(db, current_user_id).filter(
         models.Post.owner_id == user_id
-    ).group_by(models.Post.id).order_by(models.Post.created_at.desc()).limit(limit).offset(skip).all()
+    ).group_by(models.Post.id).order_by(models.Post.created_at.desc(), models.Post.id.desc()).limit(limit).offset(skip).all()
     return _format_results(results)
 
 @router.get("/liked/{user_id}", response_model=list[PostResponseWithVotes])
-async def get_liked_posts(user_id: int, db: Session = Depends(get_db), user: Optional[models.User] = Depends(oauth2.get_optional_user)):
+def get_liked_posts(user_id: int, db: Session = Depends(get_db), user: Optional[models.User] = Depends(oauth2.get_optional_user), limit: int = Query(50, ge=1, le=100), skip: int = Query(0, ge=0)):
     current_user_id = user.id if user else -1
     liked_post_ids = db.query(models.Vote.post_id).filter(models.Vote.user_id == user_id).subquery()
     results = _post_query_base(db, current_user_id).filter(
         models.Post.id.in_(liked_post_ids)
-    ).group_by(models.Post.id).order_by(models.Post.created_at.desc()).all()
+    ).group_by(models.Post.id).order_by(models.Post.created_at.desc(), models.Post.id.desc()).limit(limit).offset(skip).all()
     return _format_results(results)
 
 @router.get("/following", response_model=list[PostResponseWithVotes])
-async def get_following_posts(db: Session = Depends(get_db), user: models.User = Depends(oauth2.get_current_user), limit: int = Query(10, ge=1, le=100), skip: int = Query(0, ge=0)):
+def get_following_posts(db: Session = Depends(get_db), user: models.User = Depends(oauth2.get_current_user), limit: int = Query(10, ge=1, le=100), skip: int = Query(0, ge=0)):
     followed_ids = db.query(models.Follow.following_id).filter(models.Follow.follower_id == user.id).subquery()
     results = _post_query_base(db, user.id).filter(
         models.Post.owner_id.in_(followed_ids)
-    ).group_by(models.Post.id).order_by(models.Post.created_at.desc()).limit(limit).offset(skip).all()
+    ).group_by(models.Post.id).order_by(models.Post.created_at.desc(), models.Post.id.desc()).limit(limit).offset(skip).all()
     return _format_results(results)
 
 @router.get("/recommended", response_model=list[PostResponseWithVotes])
-async def get_recommended_posts(
+def get_recommended_posts(
     db: Session = Depends(get_db),
     user: Optional[models.User] = Depends(oauth2.get_optional_user),
     limit: int = Query(10, ge=1, le=100),
     skip: int = Query(0, ge=0)
 ):
-    user_id = user.id if user else -1
     # If the user is not authenticated or not logged in, we fall back to trending posts
     if not user:
         results = _post_query_base(db, -1).filter(
             models.Post.published == True
         ).group_by(models.Post.id).order_by(
-            text("votes DESC, comment_count DESC, created_at DESC")
+            text("votes DESC, comment_count DESC, created_at DESC"),
+            models.Post.id.desc()
         ).limit(limit).offset(skip).all()
         return _format_results(results)
     
@@ -176,7 +189,8 @@ async def get_recommended_posts(
             models.Post.owner_id != user.id,
             models.Post.published == True
         ).group_by(models.Post.id).order_by(
-            text("votes DESC, comment_count DESC, created_at DESC")
+            text("votes DESC, comment_count DESC, created_at DESC"),
+            models.Post.id.desc()
         ).limit(limit).offset(skip).all()
         return _format_results(results)
         
@@ -186,16 +200,18 @@ async def get_recommended_posts(
         models.Post.published == True,
         models.Post.embedding != None
     ).group_by(models.Post.id).order_by(
-        models.Post.embedding.cosine_distance(centroid)
+        models.Post.embedding.cosine_distance(centroid),
+        models.Post.id.desc()
     ).limit(limit).offset(skip).all()
     
     return _format_results(results)
 
 @router.get("/trending", response_model=list[PostResponseWithVotes])
-async def get_trending_posts(
+def get_trending_posts(
     db: Session = Depends(get_db),
     user: Optional[models.User] = Depends(oauth2.get_optional_user),
-    limit: int = Query(10, ge=1, le=100)
+    limit: int = Query(10, ge=1, le=100),
+    skip: int = Query(0, ge=0)
 ):
     user_id = user.id if user else -1
     
@@ -213,8 +229,9 @@ async def get_trending_posts(
         models.Post.published == True
     ).group_by(models.Post.id).order_by(
         popularity_score.desc(),
-        models.Post.created_at.desc()
-    ).limit(limit).all()
+        models.Post.created_at.desc(),
+        models.Post.id.desc()
+    ).limit(limit).offset(skip).all()
     return _format_results(results)
 
 
@@ -243,7 +260,8 @@ async def search_posts(
         results = base.filter(
             models.Post.embedding != None
         ).group_by(models.Post.id).order_by(
-            models.Post.embedding.cosine_distance(query_embedding)
+            models.Post.embedding.cosine_distance(query_embedding),
+            models.Post.id.desc()
         ).limit(limit).offset(skip).all()
         if results:
             return _format_results(results)
@@ -252,7 +270,8 @@ async def search_posts(
     results = base.filter(
         models.Post.title.contains(query_text) | models.Post.content.contains(query_text)
     ).group_by(models.Post.id).order_by(
-        models.Post.created_at.desc()
+        models.Post.created_at.desc(),
+        models.Post.id.desc()
     ).limit(limit).offset(skip).all()
     return _format_results(results)
 
@@ -395,13 +414,12 @@ async def translate_post(id: int, req: TranslatePostRequest, db: Session = Depen
 
 
 @router.get("/{id}", response_model=PostResponseWithVotes)
-async def get_post(id: int, db: Session = Depends(get_db), user: Optional[models.User] = Depends(oauth2.get_optional_user)):
+def get_post(id: int, db: Session = Depends(get_db), user: Optional[models.User] = Depends(oauth2.get_optional_user)):
     user_id = user.id if user else -1
     result = _post_query_base(db, user_id).filter(models.Post.id == id).group_by(models.Post.id).first()
     if not result:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Post with id:{id} not found!")
-    p, v, h, hr, c, r = result
-    return {"Post": p, "votes": v, "has_voted": h, "has_reposted": hr, "comment_count": c, "repost_count": r}
+    return _format_results([result])[0]
 
 @router.post("/",status_code=status.HTTP_201_CREATED,response_model=PostResponse)
 async def create_post(post:PostCreate,db:Session = Depends(get_db),user: int = Depends(oauth2.get_current_user)):
@@ -413,7 +431,7 @@ async def create_post(post:PostCreate,db:Session = Depends(get_db),user: int = D
     return new_post
 
 @router.delete("/{id}",status_code=status.HTTP_204_NO_CONTENT)
-async def delete_post(id:int,db:Session=Depends(get_db),user: int = Depends(oauth2.get_current_user)):
+def delete_post(id:int,db:Session=Depends(get_db),user: int = Depends(oauth2.get_current_user)):
     post_query = db.query(models.Post).filter(models.Post.id==id)
     post = post_query.first()
     if post == None:
@@ -576,7 +594,10 @@ async def generate_cover(req: GenerateContentRequest):
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Image generation failed")
 
     try:
-        upload_result = uploader.upload(img_bytes, folder="quill/covers/ai", resource_type="image")
+        # Cloudinary's SDK is synchronous; keep the network call off the loop.
+        upload_result = await run_in_threadpool(
+            uploader.upload, img_bytes, folder="quill/covers/ai", resource_type="image"
+        )
     except Exception as exc:
         logger.error("Cover image upload to Cloudinary failed: %s", exc)
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Image upload failed")
