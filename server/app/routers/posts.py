@@ -1,5 +1,7 @@
 import httpx
+import io
 import json
+import logging
 from cloudinary import uploader
 import cloudinary
 from sqlalchemy import func, text
@@ -9,15 +11,43 @@ from sqlalchemy.orm import Session
 from ..database import get_db 
 from .. import models,oauth2
 from ..config import settings
+from ..utils import GroqResponseError, extract_groq_content
 from fastapi import status,Response,APIRouter,Depends,Query,Request
 from fastapi.exceptions import HTTPException
+from starlette.concurrency import run_in_threadpool
 from typing import Optional
 
-async def generate_post_embedding(title: str, content: str) -> Optional[list[float]]:
+logger = logging.getLogger(__name__)
+
+
+class ImageGenerationError(RuntimeError):
+    """Raised when the text-to-image provider fails to return an image."""
+
+
+def _generate_cover_image(prompt: str, model: str, provider: str) -> bytes:
+    """Render `prompt` into image bytes via Hugging Face Inference Providers.
+
+    Uses the official InferenceClient because HF retired text-to-image on its
+    own `hf-inference` provider and the raw router path differs per provider.
+    """
+    from huggingface_hub import InferenceClient
+
+    try:
+        client = InferenceClient(api_key=settings.hf_api_key, provider=provider)
+        image = client.text_to_image(prompt, model=model)
+    except Exception as exc:
+        raise ImageGenerationError(f"{provider}/{model} request failed: {exc}") from exc
+
+    buffer = io.BytesIO()
+    image.save(buffer, format="JPEG")
+    return buffer.getvalue()
+
+
+async def _embed_text(text_to_embed: str) -> Optional[list[float]]:
+    """Return a 768-dim Gemini embedding for `text_to_embed`, or None on failure."""
     gemini_key = settings.gemini_api_key
     if not gemini_key:
         return None
-    text_to_embed = f"Title: {title}\n\nContent: {content}"
     url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-2:embedContent?key={gemini_key}"
     payload = {
         "model": "models/gemini-embedding-2",
@@ -30,14 +60,21 @@ async def generate_post_embedding(title: str, content: str) -> Optional[list[flo
         async with httpx.AsyncClient(timeout=10) as client:
             response = await client.post(url, json=payload)
             if response.status_code == 200:
-                data = response.json()
-                return data["embedding"]["values"]
-            else:
-                print(f"Gemini embedding API error: {response.status_code} - {response.text}")
-                return None
+                return response.json()["embedding"]["values"]
+            logger.error("Gemini embedding API error: %s - %s", response.status_code, response.text)
+            return None
     except Exception as e:
-        print(f"Failed to fetch embedding: {e}")
+        logger.error("Failed to fetch embedding: %s", e)
         return None
+
+
+async def generate_post_embedding(title: str, content: str) -> Optional[list[float]]:
+    return await _embed_text(f"Title: {title}\n\nContent: {content}")
+
+
+async def generate_query_embedding(query: str) -> Optional[list[float]]:
+    # Queries are embedded in the same space as posts, so no "Title:" prefix.
+    return await _embed_text(query)
 
 router = APIRouter(prefix="/posts",tags=["Posts"])
 
@@ -181,6 +218,45 @@ async def get_trending_posts(
     return _format_results(results)
 
 
+@router.get("/search", response_model=list[PostResponseWithVotes])
+async def search_posts(
+    q: str = Query(..., min_length=1, max_length=500, description="Search query"),
+    db: Session = Depends(get_db),
+    user: Optional[models.User] = Depends(oauth2.get_optional_user),
+    limit: int = Query(20, ge=1, le=100),
+    skip: int = Query(0, ge=0),
+):
+    """Search posts by meaning using Gemini embeddings + pgvector cosine distance.
+
+    Falls back to a keyword match on title/content when embeddings are
+    unavailable (no Gemini key, API failure) or when no embedded post matches.
+    """
+    query_text = q.strip()
+    if not query_text:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Search query cannot be empty")
+
+    user_id = user.id if user else -1
+    base = _post_query_base(db, user_id).filter(models.Post.published == True)
+
+    query_embedding = await generate_query_embedding(query_text)
+    if query_embedding is not None:
+        results = base.filter(
+            models.Post.embedding != None
+        ).group_by(models.Post.id).order_by(
+            models.Post.embedding.cosine_distance(query_embedding)
+        ).limit(limit).offset(skip).all()
+        if results:
+            return _format_results(results)
+
+    # Keyword fallback — also covers a brand-new DB where no post is embedded yet.
+    results = base.filter(
+        models.Post.title.contains(query_text) | models.Post.content.contains(query_text)
+    ).group_by(models.Post.id).order_by(
+        models.Post.created_at.desc()
+    ).limit(limit).offset(skip).all()
+    return _format_results(results)
+
+
 @router.get("/tts")
 async def get_tts(q: str, lang: Optional[str] = "en"):
     import edge_tts
@@ -257,7 +333,7 @@ async def translate_post(id: int, req: TranslatePostRequest, db: Session = Depen
                     "Content-Type": "application/json"
                 },
                 json={
-                    "model": "llama-3.1-8b-instant",
+                    "model": settings.groq_model,
                     "messages": [
                         {"role": "system", "content": "You are a professional translator that translates content accurately and formats the response using the exact requested separators: ===TITLE=== and ===CONTENT===. Do not output any preamble, markdown blocks outside the tags, or conversational text."},
                         {"role": "user", "content": prompt}
@@ -279,7 +355,10 @@ async def translate_post(id: int, req: TranslatePostRequest, db: Session = Depen
                 raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"Groq Error: {error_detail}")
             
             result = response.json()
-            translation_text = result["choices"][0]["message"]["content"].strip()
+            try:
+                translation_text = extract_groq_content(result, "translation")
+            except GroqResponseError as exc:
+                raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc))
             import re
             # Split the text using any separator tag like ===TITLE===, ===Título===, ===CONTENT===, etc.
             parts = re.split(r'===[^=\n]+===', translation_text)
@@ -394,7 +473,7 @@ Give a concise 2-3 sentence summary. If the content is vague or meaningless, jus
                 "Content-Type": "application/json"
             },
             json={
-                "model": "llama-3.1-8b-instant",
+                "model": settings.groq_model,
                 "messages": [
                     {"role": "user", "content": prompt}
                 ],
@@ -406,8 +485,10 @@ Give a concise 2-3 sentence summary. If the content is vague or meaningless, jus
         if response.status_code != 200:
             raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="AI summarization failed")
         
-        result = response.json()
-        summary = result["choices"][0]["message"]["content"].strip()
+        try:
+            summary = extract_groq_content(response.json(), "summarization")
+        except GroqResponseError as exc:
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc))
     
     return {"summary": summary}
 
@@ -433,7 +514,7 @@ Use a natural, engaging tone — start with an intro, develop the idea, end with
                 "Content-Type": "application/json"
             },
             json={
-                "model": "llama-3.1-8b-instant",
+                "model": settings.groq_model,
                 "messages": [{"role": "user", "content": prompt}],
                 "temperature": 0.7,
                 "max_tokens": 600
@@ -443,8 +524,10 @@ Use a natural, engaging tone — start with an intro, develop the idea, end with
         if response.status_code != 200:
             raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Content generation failed")
 
-        result = response.json()
-        content = result["choices"][0]["message"]["content"].strip()
+        try:
+            content = extract_groq_content(response.json(), "content generation")
+        except GroqResponseError as exc:
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc))
 
     return {"content": content}
 
@@ -483,18 +566,27 @@ async def generate_cover(req: GenerateContentRequest):
         gemini_result = gemini_resp.json()
         prompt = gemini_result["candidates"][0]["content"]["parts"][0]["text"].strip()
 
-        flux_resp = await client.post(
-            "https://router.huggingface.co/hf-inference/models/black-forest-labs/FLUX.1-schnell",
-            headers={"Authorization": f"Bearer {hf_key}"},
-            json={"inputs": prompt},
+    # FLUX runs on a blocking socket client, so keep it off the event loop.
+    try:
+        img_bytes = await run_in_threadpool(
+            _generate_cover_image, prompt, settings.hf_image_model, settings.hf_image_provider
         )
+    except ImageGenerationError as exc:
+        logger.error("Cover image generation failed: %s", exc)
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Image generation failed")
 
-        if flux_resp.status_code != 200:
-            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Image generation failed")
-
-        img_bytes = flux_resp.content
+    try:
         upload_result = uploader.upload(img_bytes, folder="quill/covers/ai", resource_type="image")
-        return {"image_url": upload_result.get("secure_url")}
+    except Exception as exc:
+        logger.error("Cover image upload to Cloudinary failed: %s", exc)
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Image upload failed")
+
+    image_url = upload_result.get("secure_url")
+    if not image_url:
+        logger.error("Cloudinary upload returned no secure_url: %s", upload_result)
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Image upload failed")
+
+    return {"image_url": image_url}
 
 @router.post("/polish-title", response_model=PolishTitleResponse)
 async def polish_title(req: GenerateContentRequest):
@@ -520,7 +612,7 @@ Output only the polished title, nothing else."""
                 "Content-Type": "application/json"
             },
             json={
-                "model": "llama-3.1-8b-instant",
+                "model": settings.groq_model,
                 "messages": [{"role": "user", "content": prompt}],
                 "temperature": 0.7,
                 "max_tokens": 100
@@ -530,8 +622,10 @@ Output only the polished title, nothing else."""
         if response.status_code != 200:
             raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Title polish failed")
 
-        result = response.json()
-        polished = result["choices"][0]["message"]["content"].strip().strip('"')
+        try:
+            polished = extract_groq_content(response.json(), "title polish").strip('"')
+        except GroqResponseError as exc:
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc))
 
     return {"title": polished}
 
@@ -617,7 +711,7 @@ Post Content: {content}
                 "Content-Type": "application/json"
             },
             json={
-                "model": "llama-3.1-8b-instant",
+                "model": settings.groq_model,
                 "messages": [
                     {"role": "user", "content": prompt}
                 ],
@@ -629,8 +723,10 @@ Post Content: {content}
         if response.status_code != 200:
             raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="AI generation failed")
             
-        res_json = response.json()
-        devil_response = res_json["choices"][0]["message"]["content"].strip()
+        try:
+            devil_response = extract_groq_content(response.json(), "Devil's Advocate")
+        except GroqResponseError as exc:
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc))
 
     devil_user = db.query(models.User).filter(models.User.email == "devilsadvocate@quill.ai").first()
     if not devil_user:
